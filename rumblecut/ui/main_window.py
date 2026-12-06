@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME, __version__, analysis, config, context_images, downloader, editor
 from .. import ffmpeg_tools as ft
 from .. import ai, diction, gpu_pack, transcribe, updater
-from .timeline import ClipTimeline, Scrubber, Timeline, fmt_time
+from .timeline import volume_levels, ClipTimeline, Scrubber, Timeline, fmt_time
 from .workers import Worker
 
 try:
@@ -1043,6 +1043,7 @@ class MainWindow(QMainWindow):
             self.src_label.setText("")
             self.src_label.hide()
             self.timeline.set_data(0)
+            self._set_volume_curve(None)
             self.timeline.set_clips([])
             self.timeline.set_sections([])
             self._fill_clip_list()
@@ -1786,6 +1787,9 @@ class MainWindow(QMainWindow):
         self.timeline.time_fn = self.project.to_stream
         self.timeline.joins = [sg[0] for sg in self.project.segments[1:]]
         self.timeline.set_data(self.info.duration)
+        self._set_volume_curve(None)
+        # show the sound level straight away, before any scan (skipped if a saved session brings its own)
+        QTimer.singleShot(0, lambda: self._measure_volume() if self.timeline.loud is None else None)
         self.timeline.set_clips([])
         self.candidates = []
         self.btn_reask.setEnabled(False)
@@ -1908,6 +1912,7 @@ class MainWindow(QMainWindow):
             self.project.sections = new_secs
         self._fill_summary()
         self.timeline.set_data(res.duration, res.times, res.score)
+        self._set_volume_curve(getattr(res, "loudness", None))
         self.show_more(first=True)
         n = len(res.highlights)
         note = getattr(res, "word_note", "")
@@ -2256,6 +2261,7 @@ class MainWindow(QMainWindow):
             self.clip_tl.cuts = [(a + c.offset, b + c.offset) for a, b in c.cuts]
             self.clip_tl.others = self._others_for(c)
             self.clip_tl.hidden = c.hidden
+            self.clip_tl.loud = self.timeline.loud
             self.clip_tl.set_clip(c.start + c.offset, c.end + c.offset, lim,
                                   getattr(r_, "times", None), getattr(r_, "score", None),
                                   user=c.origin, keep_view=keep_view)
@@ -3732,6 +3738,39 @@ class MainWindow(QMainWindow):
     def _session_file() -> Path:
         return config.app_data_dir() / "last session.rcproj"
 
+    def _set_volume_curve(self, db):
+        """Show the sound level at every point of the stream on the timelines."""
+        lv = volume_levels(db)
+        self.timeline.set_volume(lv)
+        self.clip_tl.loud = lv
+        self.clip_tl.update()
+        st = getattr(self, "script_tab", None)
+        if st is not None:
+            st.overview.set_volume(lv)
+            st.clip_tl.loud = lv
+            st.clip_tl.update()
+
+    def _measure_volume(self):
+        src = self.project.source
+        if not src or not os.path.exists(src) or getattr(self, "_vol_worker", None):
+            return
+        dur = float((self.result.duration if self.result is not None else 0)
+                    or (self.info.duration if self.info else 0) or 0)
+        w = Worker(analysis.audio_loudness, src, dur)
+        self._vol_worker = w
+
+        def done(db, src=src):
+            self._vol_worker = None
+            if self.project.source != src:
+                return
+            if self.result is not None:
+                self.result.loudness = np.asarray(db, dtype=float)
+            self._set_volume_curve(np.asarray(db, dtype=float))
+
+        w.done.connect(done)
+        w.failed.connect(lambda _m: setattr(self, "_vol_worker", None))
+        w.start()
+
     def _pack_analysis(self):
         """The scan (timeline curve + the moments not shown yet) as plain data for the project file."""
         r = self.result
@@ -3740,6 +3779,8 @@ class MainWindow(QMainWindow):
         return {"duration": float(r.duration),
                 "times": [round(float(x), 2) for x in r.times],
                 "score": [round(float(x), 3) for x in r.score],
+                "loudness": [round(float(x), 1) for x in (getattr(r, "loudness", None)
+                                                         if getattr(r, "loudness", None) is not None else [])],
                 "candidates": [asdict(h) for h in self.candidates],
                 "transcript": [[round(float(a), 2), round(float(b), 2), str(t)]
                                for a, b, t in (getattr(r, "transcript", None) or []) if str(t).strip()],
@@ -3797,12 +3838,17 @@ class MainWindow(QMainWindow):
                     pass
             self.result = analysis.AnalysisResult(
                 duration=float(an.get("duration") or 0), times=np.asarray(an["times"], dtype=float),
-                score=np.asarray(an["score"], dtype=float), loudness=np.zeros(0), scene_times=[], highlights=hs,
+                score=np.asarray(an["score"], dtype=float),
+                loudness=np.asarray(an.get("loudness") or [], dtype=float), scene_times=[], highlights=hs,
                 transcript=[tuple(x) for x in an.get("transcript", [])])
             self.candidates = hs
             self._shown_total = int(an.get("shown", 0))
             self.timeline.set_data(self.result.duration or (self.info.duration if self.info else 0),
                                    self.result.times, self.result.score)
+            if len(self.result.loudness) > 1:
+                self._set_volume_curve(self.result.loudness)
+            else:        # saved before the volume was kept: measure it again in the background
+                self._measure_volume()
         self._fill_summary()
         self._fill_clip_list()
         self._update_more_button()

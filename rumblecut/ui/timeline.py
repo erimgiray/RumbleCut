@@ -33,6 +33,70 @@ def _hatch(p, rect, colour, step=7):
         k += step
     p.restore()
 
+def volume_levels(db) -> np.ndarray | None:
+    """Loudness in dB per half second -> 0..1 for drawing: the loudest bits reach the top, and anything
+    45 dB below them (near silence) sits on the floor. Shows the sound at every point of the stream."""
+    if db is None or len(db) < 2:
+        return None
+    db = np.asarray(db, dtype=float)
+    top = float(np.percentile(db, 99.5))
+    floor = top - 45.0
+    return np.clip((db - floor) / max(1.0, top - floor), 0.0, 1.0)
+
+
+VOL_TOP = QColor(110, 190, 230, 200)        # volume: soft blue, so the green moments still stand out
+VOL_BOTTOM = QColor(60, 110, 160, 90)
+
+
+def _draw_volume(p, vals, xa, xb, bottom, h):
+    """Volume as a filled envelope (one value per pixel column)."""
+    if vals is None or len(vals) < 2:
+        return
+    path = QPainterPath(QPointF(xa, bottom))
+    n = len(vals) - 1
+    for j, v in enumerate(vals):
+        path.lineTo(QPointF(xa + j * (xb - xa) / n, bottom - float(v) * h))
+    path.lineTo(QPointF(xb, bottom))
+    grad = QLinearGradient(0, bottom - h, 0, bottom)
+    grad.setColorAt(0, VOL_TOP)
+    grad.setColorAt(1, VOL_BOTTOM)
+    p.fillPath(path, grad)
+
+
+def _draw_score(p, vals, xa, xb, bottom, h, col, width):
+    """The AI's interest score as a thin line on top of the volume - only where it rises, so it doesn't
+    draw a line along the floor."""
+    n = max(1, len(vals) - 1)
+    path, on = QPainterPath(), False
+    for j, v in enumerate(vals):
+        x, y = xa + j * (xb - xa) / n, bottom - float(v) * h
+        if v > 0.02:
+            if not on:
+                path.moveTo(QPointF(x, bottom))
+                on = True
+            path.lineTo(QPointF(x, y))
+        elif on:
+            path.lineTo(QPointF(x, bottom))
+            on = False
+    p.setPen(QPen(col, width))
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(path)
+
+
+def _pool(arr, times, a, b, width):
+    """The part of arr between times a and b, max-pooled to `width` columns, plus its x-range in time."""
+    i0 = max(0, int(np.searchsorted(times, a)) - 1)
+    i1 = min(len(arr), int(np.searchsorted(times, b)) + 2)
+    seg = arr[i0:i1]
+    if len(seg) < 2:
+        return None, a, b
+    if len(seg) > width:
+        vals = np.array([x.max() if len(x) else 0 for x in np.array_split(seg, width)])
+    else:
+        vals = seg
+    return vals, float(times[i0]), float(times[i1 - 1])
+
+
 class Timeline(QWidget):
     seek = Signal(float)
     clip_clicked = Signal(int)
@@ -51,6 +115,7 @@ class Timeline(QWidget):
         self.duration = 0.0
         self.times: np.ndarray | None = None
         self.score: np.ndarray | None = None
+        self.loud: np.ndarray | None = None  # 0..1 volume per time step (volume_levels)
         self.clips: list[tuple[float, float]] = []
         self.selected = -1
         self.tips: list[str] = []
@@ -65,6 +130,10 @@ class Timeline(QWidget):
         self.sections: list[tuple[float, float, float, str]] = []   # AI summary: start, end, interest, text
         self._dragging = False
         self.view = (0.0, 0.0)              # visible stretch (start, end); (0, duration) = zoomed out
+
+    def set_volume(self, levels):
+        self.loud = levels
+        self.update()
 
     def set_data(self, duration, times=None, score=None):
         new = float(duration or 0)
@@ -246,29 +315,19 @@ class Timeline(QWidget):
                 p.setFont(f0)
             else:
                 p.drawText(QRectF(x0 - 10, 1, max(20, x1 - x0 + 20), 16), Qt.AlignCenter, f"{mark}{i + 1}")
-        # score curve (just the visible stretch)
+        # volume at every point (just the visible stretch), then the interest score as a thin line on top
+        tm = self.times
+        w = max(2, int(self.width() - 16))
+        if self.loud is not None and len(self.loud) > 1:
+            lt = tm if tm is not None and len(tm) == len(self.loud) else np.arange(len(self.loud)) * 0.5
+            vals, ta, tb = _pool(self.loud, lt, va, vb, w)
+            if vals is not None:
+                _draw_volume(p, vals, self._x(ta), self._x(tb), bottom, h * 0.92)
         sc = self.score
-        xa, xb = 8.0, self.width() - 8.0
-        if sc is not None and len(sc) > 1 and self.times is not None and len(self.times) == len(sc):
-            i0 = max(0, int(np.searchsorted(self.times, va)) - 1)
-            i1 = min(len(sc), int(np.searchsorted(self.times, vb)) + 2)
-            xa, xb = self._x(float(self.times[i0])), self._x(float(self.times[i1 - 1]))
-            sc = sc[i0:i1]
-        if sc is not None and len(sc) > 1:
-            w = max(2, self.width() - 16)
-            idx = np.linspace(0, len(sc) - 1, w).astype(int)
-            # max-pool so short spikes stay visible when zoomed out
-            bins = np.array_split(sc, w) if len(sc) > w else None
-            vals = np.array([b.max() if len(b) else 0 for b in bins]) if bins else sc[idx]
-            path = QPainterPath(QPointF(xa, bottom))
-            for j, v in enumerate(vals):
-                path.lineTo(QPointF(xa + j * (xb - xa) / (len(vals) - 1), bottom - v * h))
-            path.lineTo(QPointF(xb, bottom))
-            grad = QLinearGradient(0, top, 0, bottom)
-            grad.setColorAt(0, QColor(255, 120, 60, 200))
-            grad.setColorAt(0.5, QColor(133, 199, 66, 150))
-            grad.setColorAt(1, QColor(60, 120, 200, 60))
-            p.fillPath(path, grad)
+        if sc is not None and tm is not None and len(sc) > 1 and len(tm) == len(sc):
+            vals, ta, tb = _pool(sc, tm, va, vb, w)
+            if vals is not None:
+                _draw_score(p, vals, self._x(ta), self._x(tb), bottom, h, QColor(255, 140, 60, 220), 1.5)
         # playhead
         x = self._x(self.playhead)
         if va <= self.playhead <= vb:
@@ -487,6 +546,7 @@ class ClipTimeline(QWidget):
         self.limits = (0.0, 1e9)
         self.playhead = 0.0
         self.times = self.score = None
+        self.loud = None               # 0..1 volume per time step, shared with the main timeline
         self.time_fn = lambda t: t
         self.user = False
         self.end_fn = None         # stream time for an end point (defaults to time_fn)
@@ -562,16 +622,18 @@ class ClipTimeline(QWidget):
                 p.setPen(QColor("#6b7280"))
                 p.drawText(QRectF(x - 30, bottom + 1, 60, 14), Qt.AlignCenter, fmt_time(self.time_fn(t)))
             t += step
-        # score curve for this stretch
-        if self.score is not None and self.times is not None and len(self.times) > 1:
-            sel = (self.times >= a) & (self.times <= b)
-            ts, vs = self.times[sel], self.score[sel]
-            if len(ts) > 1:
-                path = QPainterPath(QPointF(self._x(ts[0]), bottom))
-                for tt, vv in zip(ts, vs):
-                    path.lineTo(QPointF(self._x(tt), bottom - float(vv) * h * 0.9))
-                path.lineTo(QPointF(self._x(ts[-1]), bottom))
-                p.fillPath(path, QColor(133, 199, 66, 45))
+        # volume at every point of this stretch, then the interest score as a thin line
+        tm = self.times
+        w = max(2, int(self.width()))
+        if self.loud is not None and len(self.loud) > 1:
+            lt = tm if tm is not None and len(tm) == len(self.loud) else np.arange(len(self.loud)) * 0.5
+            vals, ta, tb = _pool(self.loud, lt, a, b, w)
+            if vals is not None:
+                _draw_volume(p, vals, self._x(ta), self._x(tb), bottom, h * 0.92)
+        if self.score is not None and tm is not None and len(tm) > 1 and len(tm) == len(self.score):
+            vals, ta, tb = _pool(self.score, tm, a, b, w)
+            if vals is not None:
+                _draw_score(p, vals, self._x(ta), self._x(tb), bottom, h * 0.9, QColor(255, 140, 60, 190), 1.3)
         # other moments that overlap this stretch: faint boxes, numbered (or "?" when hidden)
         p.setFont(QFont(self.font().family(), 8))
         boxes = []
