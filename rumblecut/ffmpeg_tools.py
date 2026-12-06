@@ -215,3 +215,23 @@ def extract_frame(src: str, t: float, out: str, width: int = 320) -> str:
 def safe_filename(name: str, max_len: int = 80) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" ._")
     return (name or "clip")[:max_len]
+
+
+def measure_loudness(path: str, start: float = 0.0, dur: float | None = None) -> float | None:
+    """Integrated loudness (LUFS) of part of a file, or None if it can't be measured (silence, no audio).
+    Used to play every moment at the same level, like the export's loudness levelling does."""
+    import re as _re
+    args = [ffmpeg(), "-hide_banner", "-nostats", "-ss", f"{max(0.0, start):.3f}"]
+    if dur:
+        args += ["-t", f"{max(0.5, dur):.3f}"]
+    args += ["-i", path, "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           creationflags=NO_WINDOW, timeout=120)
+    except (OSError, subprocess.SubprocessError, FFmpegError):
+        return None
+    m = _re.findall(r"I:\s*(-?[\d.]+|-inf)\s*LUFS", r.stderr)
+    if not m or m[-1] == "-inf":
+        return None
+    v = float(m[-1])
+    return v if v > -70 else None

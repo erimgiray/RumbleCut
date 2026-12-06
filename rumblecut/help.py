@@ -107,7 +107,9 @@ made yourself are blue. Your own sit at the top and are kept when you scan again
 
 **Player controls** (top row, next to *Scene changes*) - **⏮** back to the start of the selected moment,
 **▶** play/pause (Space), **⏭** to its end (Home / End keys), **−5s / +5s**, the time, and the
-listening volume (it never changes what's exported).
+listening volume knob (it never changes what's exported). **⚖ Level** (on by default) plays every moment
+at the same loudness - the export levels each clip the same way - so quiet and loud moments sound alike
+while you edit. Hover over it to see how loud the selected moment was and how much it was turned down.
 
 **The main timeline**
 - The moment you're on is filled in; the others are dotted outlines. While one plays it glows white with ▶.
@@ -215,7 +217,9 @@ that exact moment - like an editor adding B-roll. You approve every one; only ap
   and **volume** knob (or "same as all" - the defaults on the right).
   **💾 Export** saves just that clip; **✏** opens it in the Clip studio.
 - **Volume knobs** - the knob in *Defaults for all clips* sets how loud the exported sound is
-  (100 % = as it is, up to 200 %). Each clip's knob shows "· all" while it follows the default;
+  (100% = the levelled sound as it is, up to 200%; above 100% the arc turns amber, and the white tick
+  marks 100%). Every volume knob in the app looks the same: the green arc is the level and the number in
+  the middle is the percentage. Each clip's knob shows "· all" while it follows the default;
   double-click it to go back to that. The player's volume never affects exports, so you can edit quietly
   and still export at 100 %.
 - **Shapes:** Original, 16:9, **9:16 vertical** (crop or blurred background), 1:1. Resolution 480p to 4K,

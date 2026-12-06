@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, fields
 import subprocess
@@ -34,7 +35,7 @@ from .workers import Worker
 try:
     if os.environ.get("RUMBLECUT_NO_PREVIEW"):
         raise ImportError("preview disabled")
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimedia import QAudio, QAudioOutput, QMediaPlayer
     from PySide6.QtMultimediaWidgets import QVideoWidget
     HAVE_MM = True
 except Exception:  # pragma: no cover - multimedia missing
@@ -293,34 +294,81 @@ def parse_secs(text: str):
     return int(round(total)) if pos and not t[pos:].strip() else None
 
 
+class _LevelDial(QDial):
+    """A volume dial drawn so its level is easy to read: a grey track, a green arc up to the current
+    level (amber above 100 %), a tick at 100 %, and the percentage written in the middle."""
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        side = min(self.width(), self.height())
+        pen_w = max(3.0, side * 0.12)
+        r = QRectF((self.width() - side) / 2 + pen_w / 2 + 1, (self.height() - side) / 2 + pen_w / 2 + 1,
+                   side - pen_w - 2, side - pen_w - 2)
+        lo, hi, v = self.minimum(), self.maximum(), self.value()
+        frac = (v - lo) / max(1, hi - lo)
+        start, span = 225 * 16, -270 * 16                       # 7 o'clock round to 5 o'clock
+        track = QPen(QColor("#333842"), pen_w, Qt.SolidLine, Qt.RoundCap)
+        p.setPen(track)
+        p.drawArc(r, start, span)
+        hot = hi > 100 and v > 100
+        col = QColor("#e0a33a" if hot else ACCENT)
+        if not self.isEnabled():
+            col = QColor("#5b616b")
+        if frac > 0.003:
+            p.setPen(QPen(col, pen_w, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(r, start, int(span * frac))
+        if hi > 100:                                             # where 100 % is
+            a = math.radians(225 - 270 * (100 - lo) / (hi - lo))
+            cx, cy = r.center().x(), r.center().y()
+            ro, ri = r.width() / 2 + pen_w / 2 + 1, r.width() / 2 - pen_w / 2 - 1
+            p.setPen(QPen(QColor("#e5e7eb"), 1.6))
+            p.drawLine(QPointF(cx + ri * math.cos(a), cy - ri * math.sin(a)),
+                       QPointF(cx + ro * math.cos(a), cy - ro * math.sin(a)))
+        f = QFont(self.font())
+        f.setPixelSize(max(8, int(side * 0.27)))
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#e5e7eb") if self.isEnabled() else QColor("#7a808a"))
+        p.drawText(r, Qt.AlignCenter, f"{v}")
+        p.end()
+
+
 class VolumeKnob(QWidget):
-    """A small volume knob (0–200 %) with its value beside it. With follow=True it can also mean
-    “same as all” (shown as e.g. “100 % · all”); double-click puts it back to that."""
+    """The one volume control used everywhere (playback and export), so they all look and read the same:
+    a dial with its level drawn as a green arc and the number in the middle, and “80%” beside it.
+    max_pct 100 for playback, 200 for export (above 100 % is louder than the levelled sound, shown amber).
+    With follow=True it can also mean “same as all” (shown as e.g. “100% · all”); double-click puts it back
+    to that, otherwise to its default."""
     changed = Signal(object)          # percent (int), or None for “same as all”
 
-    def __init__(self, value: int = 100, follow: bool = False, size: int = 34):
+    def __init__(self, value: int = 100, follow: bool = False, size: int = 40, max_pct: int = 200,
+                 default: int = 100, tip: str = "Volume of the exported sound"):
         super().__init__()
-        self._follow, self._own = follow, not follow
+        self._follow, self._own, self._default = follow, not follow, default
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(4)
-        self.dial = QDial()
-        self.dial.setRange(0, 200)
+        h.setSpacing(5)
+        self.dial = _LevelDial()
+        self.dial.setRange(0, max_pct)
         self.dial.setSingleStep(5)
         self.dial.setPageStep(25)
-        self.dial.setNotchesVisible(True)
-        self.dial.setNotchTarget(8)
+        self.dial.setWrapping(False)
         self.dial.setFixedSize(size, size)
         self.dial.setValue(value)
-        self.dial.setToolTip("Volume of the exported sound - turn it, or scroll on it. Double-click: back to "
-                             + ("the same as all" if follow else "100 %"))
+        self.dial.setToolTip(f"{tip} - drag round, or scroll on it. Double-click: back to "
+                             + ("the same as all" if follow else f"{default}%"))
         self.lbl = QLabel("")
-        self.lbl.setMinimumWidth(78 if follow else 44)
+        self.lbl.setObjectName("vollbl")
+        self.lbl.setMinimumWidth(76 if follow else 40)
         h.addWidget(self.dial)
         h.addWidget(self.lbl)
         self.dial.valueChanged.connect(self._turned)
         self.dial.installEventFilter(self)
         self._show()
+
+    def value(self) -> int:
+        return self.dial.value()
 
     def set_value(self, pct: int, own: bool | None = None):
         self.dial.blockSignals(True)
@@ -329,6 +377,7 @@ class VolumeKnob(QWidget):
         if own is not None:
             self._own = own
         self._show()
+        self.dial.update()
 
     def _turned(self, v):
         self._own = True
@@ -337,7 +386,7 @@ class VolumeKnob(QWidget):
 
     def _show(self):
         v = self.dial.value()
-        self.lbl.setText(f"{v} %" + (" · all" if self._follow and not self._own else ""))
+        self.lbl.setText(f"{v}%" + (" · all" if self._follow and not self._own else ""))
 
     def eventFilter(self, obj, ev):
         if ev.type() == QEvent.MouseButtonDblClick:
@@ -346,7 +395,7 @@ class VolumeKnob(QWidget):
                 self._show()
                 self.changed.emit(None)
             else:
-                self.dial.setValue(100)
+                self.dial.setValue(self._default)
             return True
         return False
 
@@ -1494,13 +1543,24 @@ class MainWindow(QMainWindow):
         self.btn_preview = QPushButton("👁 Preview effects")
         self.btn_preview.setToolTip("Quick low-res render of the selected clip with all effects applied")
         self.btn_preview.clicked.connect(self.render_preview)
-        self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setValue(80); self.vol.setMaximumWidth(90)
-        self.vol.setMinimumHeight(26)            # room for the round handle (it was clipped)
-        self.vol_lbl = QLabel("80%"); self.vol_lbl.setMinimumWidth(38)
-        self.vol.valueChanged.connect(lambda x: self.vol_lbl.setText(f"{x}%"))
-        if self.player and self.audio:
-            self.audio.setVolume(0.8)
-            self.vol.valueChanged.connect(lambda x: self.audio.setVolume(x / 100))
+        # playback volume: the same knob as the export ones. With ⚖ Level on, every moment plays at the
+        # same loudness (the export levels each clip's loudness too), so a quiet moment and a loud one
+        # sound alike and the knob means the same thing everywhere.
+        st = config.load_settings()
+        self.vol = VolumeKnob(int(st.get("play_volume", 80)), size=34, max_pct=100, default=80,
+                              tip="Playback volume (only how loud it plays here - not the export)")
+        self.vol.changed.connect(lambda v: (config.save_settings({"play_volume": int(v)}), self._apply_volume()))
+        self.btn_level = QToolButton()
+        self.btn_level.setText("⚖ Level")
+        self.btn_level.setCheckable(True)
+        self.btn_level.setChecked(bool(st.get("play_level", True)))
+        self.btn_level.setToolTip("Play every moment at the same loudness, like the export does")
+        self.btn_level.toggled.connect(lambda on: (config.save_settings({"play_level": bool(on)}),
+                                                   self._apply_volume()))
+        self._level_gain = 1.0           # playback loudness correction for the selected moment
+        self._level_cache: dict = {}
+        self._level_workers: list = []
+        self._apply_volume()
         # playback controls sit in the top row (next to Scene changes) so they're always in view;
         # under the video: clip actions
         sep = QFrame()
@@ -1508,7 +1568,7 @@ class MainWindow(QMainWindow):
         sep.setObjectName("vsep")
         k = self._top_bar_at
         for wdg in [sep, self.btn_to_start, self.btn_play, self.btn_to_end, back, fwd, self.pos_label,
-                    QLabel("🔊"), self.vol, self.vol_lbl]:
+                    QLabel("🔊"), self.vol, self.btn_level]:
             self._top_bar.insertWidget(k, wdg)
             k += 1
         self.btn_play.setMinimumWidth(44)
@@ -1517,7 +1577,6 @@ class MainWindow(QMainWindow):
         for b in (self.btn_play, self.btn_to_start, self.btn_to_end):
             b.setIconSize(QSize(18, 18))
         self.pos_label.setMinimumWidth(92)
-        self.vol.setMaximumWidth(72)
         tr2 = QHBoxLayout()
         for wdg in [self.btn_play_clip, self.btn_set_in, self.btn_set_out]:
             tr2.addWidget(wdg)
@@ -1645,7 +1704,7 @@ class MainWindow(QMainWindow):
         self.i_vignette.toggled.connect(lambda b: self._set("vignette", b))
         self.i_fadein.valueChanged.connect(lambda x: self._set("fade_in", x))
         self.i_fadeout.valueChanged.connect(lambda x: self._set("fade_out", x))
-        self.i_norm.toggled.connect(lambda b: self._set("normalize_audio", b))
+        self.i_norm.toggled.connect(lambda b: (self._set("normalize_audio", b), self._level_for(self.current_clip())))
         self.i_caption.textChanged.connect(lambda: self._set("caption", self.i_caption.toPlainText()))
         self.i_cappos.currentTextChanged.connect(lambda t: self._set("caption_pos", t))
         self.i_trans.currentTextChanged.connect(lambda t: self._set("transition", t))
@@ -2049,7 +2108,63 @@ class MainWindow(QMainWindow):
             span = max(tl.view[1] - tl.view[0], (b - a) * 1.4)
             mid = (a + b) / 2
             tl.set_view(mid - span / 2, mid + span / 2)
+        self._level_for(c)
         self.seek_clip(c, c.start)
+
+    # ---- playback loudness -------------------------------------------------------------------------
+    # LUFS every moment plays at. Loud moments are turned down to it; quiet ones are turned up (up to +12 dB)
+    # using the room the knob leaves below full volume - the player can't go past 100 %.
+    LEVEL_TARGET = -20.0
+
+    def _apply_volume(self):
+        if not (self.player and self.audio):
+            return
+        pct = self.vol.value() / 100
+        try:          # the knob is even to the ear: 50 % sounds half as loud, not almost full
+            lin = QAudio.convertVolume(pct, QAudio.LogarithmicVolumeScale, QAudio.LinearVolumeScale)
+        except Exception:
+            lin = pct ** 2
+        gain = self._level_gain if self.btn_level.isChecked() else 1.0
+        self.audio.setVolume(max(0.0, min(1.0, lin * gain)))
+        lv = self._level_info
+        self.btn_level.setToolTip(
+            "Play every moment at the same loudness, like the export does" + (
+                f"\nThis moment: {lv[0]:.0f} LUFS, played {20 * math.log10(max(1e-4, self._level_gain)):+.1f} dB"
+                + (" (as far as the volume allows - turn it down a bit for more room)"
+                   if lin * gain > 1.0 else "") if lv else ""))
+
+    _level_info = None
+
+    def _level_for(self, c):
+        """Measure the moment's loudness in the background (once), then play it at the common level."""
+        if c is None or not c.normalize_audio:
+            self._level_gain, self._level_info = 1.0, None
+            self._apply_volume()
+            return
+        key = (c.source, round(c.start, 1), round(c.end, 1))
+        if key in self._level_cache:
+            self._set_level(c, self._level_cache[key])
+            return
+        w = Worker(lambda on_progress=None, cancel=None, key=key:
+                   ft.measure_loudness(key[0], key[1], min(90.0, key[2] - key[1])))
+        def done(lufs, key=key, c=c, w=w):
+            self._level_cache[key] = lufs
+            if w in self._level_workers:
+                self._level_workers.remove(w)
+            if self.current_clip() is c:
+                self._set_level(c, lufs)
+        w.done.connect(done)
+        w.failed.connect(lambda _m, w=w: self._level_workers.remove(w) if w in self._level_workers else None)
+        self._level_workers.append(w)
+        w.start()
+
+    def _set_level(self, c, lufs):
+        if lufs is None:
+            self._level_gain, self._level_info = 1.0, None
+        else:
+            self._level_gain = max(0.05, min(4.0, 10 ** ((self.LEVEL_TARGET - lufs) / 20)))
+            self._level_info = (lufs,)
+        self._apply_volume()
 
     def _set(self, attr, value):
         if self._loading_inspector:
@@ -4687,7 +4802,7 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTe
 QPushButton, QToolButton {{ background: #2a2e36; border: 1px solid #353a44; border-radius: 6px; padding: 6px 12px; }}
 QPushButton:hover, QToolButton:hover {{ background: #333844; }}
 QPushButton:disabled {{ color: #5b6370; background: #20232a; }}
-QPushButton:checked {{ background: #2d3a22; border-color: {ACCENT}; color: #fff; }}
+QPushButton:checked, QToolButton:checked {{ background: #2d3a22; border-color: {ACCENT}; color: #fff; }}
 QPushButton#primary {{ background: {ACCENT}; color: #0b0d10; font-weight: 700; border: none; padding: 7px 18px; }}
 QPushButton#primary:hover {{ background: #9bd85c; }}
 QPushButton#danger {{ color: #fca5a5; border-color: #7f1d1d; }}
