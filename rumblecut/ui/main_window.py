@@ -97,6 +97,16 @@ def asset(name: str) -> str:
     return str(base / "assets" / name)
 
 
+def app_icon() -> QIcon:
+    """The RumbleCut icon in every size (the .ico has 16-256 px), so the taskbar and Alt-Tab get a sharp
+    one instead of a scaled single picture."""
+    ic = QIcon()
+    for name in ("icon.ico", "icon.png"):
+        if os.path.exists(asset(name)):
+            ic.addFile(asset(name))
+    return ic
+
+
 def open_folder(path: str | Path):
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
@@ -632,8 +642,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {__version__}")
-        if os.path.exists(asset("icon.png")):
-            self.setWindowIcon(QIcon(asset("icon.png")))
+        self.setWindowIcon(app_icon())
         self.resize(1440, 900)
         self.project = editor.Project()
         self.result: analysis.AnalysisResult | None = None
@@ -4940,6 +4949,7 @@ def run_app():
             pass
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setWindowIcon(app_icon())          # every window, and the taskbar button, get the icon
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     win = MainWindow()

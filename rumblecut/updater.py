@@ -99,10 +99,29 @@ def activate_downloader_override() -> None:
 def cleanup_old_exe() -> None:
     if getattr(sys, "frozen", False):
         old = Path(sys.executable).with_name(Path(sys.executable).stem + ".old.exe")
+        just_updated = old.exists()
         try:
             old.unlink(missing_ok=True)
         except OSError:
             pass
+        if just_updated:
+            refresh_shell_icon()
+
+
+def refresh_shell_icon() -> None:
+    """After an update swaps RumbleCut.exe for a new file, Windows can keep showing a blank icon from its
+    icon cache (taskbar, pinned shortcut, Start). Tell Explorer the file changed so it reloads the icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        SHCNE_UPDATEITEM, SHCNE_ASSOCCHANGED = 0x00002000, 0x08000000
+        SHCNF_PATHW, SHCNF_IDLIST, SHCNF_FLUSHNOWAIT = 0x0005, 0x0000, 0x3000
+        sh = ctypes.windll.shell32
+        sh.SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, ctypes.c_wchar_p(sys.executable), None)
+        sh.SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, None, None)
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------------------- downloader (yt-dlp)
