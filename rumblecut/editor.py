@@ -215,6 +215,7 @@ class Project:
     sections: list = field(default_factory=list)
     # the scan itself, so it survives restarts and updates: {"duration", "times", "score", "candidates", "shown"}
     analysis: dict = field(default_factory=dict)
+    wave: dict = field(default_factory=dict)   # sound levels for the timelines (analysis.pack_wave)
     # 📝 the whole stream written out: [[start, end, word], ...] in this project's time, and which stretches
     # [[a, b], ...] have been written out so far (it can be done in goes)
     script: list = field(default_factory=list)

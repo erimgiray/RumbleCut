@@ -1793,7 +1793,7 @@ class ScriptPanel(QWidget):
         if abs(ov.duration - tl.duration) > 0.01 or ov.times is not tl.times:
             ov.set_data(tl.duration, tl.times, tl.score)
         ov.time_fn, ov.joins, ov.sections = tl.time_fn, list(tl.joins), list(tl.sections)
-        ov.loud = tl.loud
+        ov.wave = tl.wave
         clips = self.project.clips
         ov.hidden = [x.hidden for x in clips]
         ov.limits = [win._clip_limits(x) for x in clips]
@@ -1810,7 +1810,7 @@ class ScriptPanel(QWidget):
         ct.cuts = [(x + c.offset, y + c.offset) for x, y in c.cuts]
         ct.others = win._others_for(c)
         ct.hidden = c.hidden
-        ct.loud = tl.loud
+        ct.wave = tl.wave
         ct.set_clip(a, b, win._clip_limits(c), tl.times, tl.score, user=c.origin, keep_view=keep_view)
         who = {"user": "★ Your pick", "manual": "✎ Your moment"}.get(c.origin, f"Moment {idx + 1}")
         self.clip_tl_title.setText(f"{who} of {len(clips)} - drag the handles to change where it starts and ends"
@@ -1828,7 +1828,7 @@ class ScriptPanel(QWidget):
             self.select_clip(c)
         c.start, c.end = round(a - c.offset, 2), round(b - c.offset, 2)
         self.clip_tl.cuts = [(x + c.offset, y + c.offset) for x, y in c.cuts]
-        self.clip_tl.loud = self.win.timeline.loud
+        self.clip_tl.wave = self.win.timeline.wave
         self.clip_tl.set_clip(a, b, self.win._clip_limits(c), self.win.timeline.times, self.win.timeline.score,
                               user=c.origin, keep_view=True)
         self._lengths()

@@ -64,6 +64,90 @@ ProgressFn = Callable[[float, str], None]
 
 
 # --------------------------------------------------------------------------- signals
+WAVE_STEP = 0.05     # seconds per waveform column (20 per second, so zoomed-in views stay smooth)
+WAVE_SR = 8000
+
+
+class Wave:
+    """The sound level at every point of a file: peak and RMS amplitude (0..1 of full scale) per
+    WAVE_STEP. Filled in chunks while it's read, so the timeline can draw it as it arrives."""
+
+    def __init__(self, step: float = WAVE_STEP):
+        self.step = step
+        self._peak: list[np.ndarray] = []
+        self._rms: list[np.ndarray] = []
+        self.peak = np.zeros(0, dtype=np.float32)
+        self.rms = np.zeros(0, dtype=np.float32)
+        self.complete = False
+
+    def add(self, peak: np.ndarray, rms: np.ndarray):
+        self._peak.append(peak)
+        self._rms.append(rms)
+
+    def gather(self):
+        """Join what has arrived so far (call from the UI thread)."""
+        k = min(len(self._peak), len(self._rms))
+        if k:
+            self.peak = np.concatenate([self.peak] + self._peak[:k])
+            self.rms = np.concatenate([self.rms] + self._rms[:k])
+            del self._peak[:k], self._rms[:k]
+        return self
+
+    def pack(self) -> dict:
+        """Small enough to keep in the session file: 0-255 per column, base64."""
+        import base64
+        self.gather()
+        q = lambda a: base64.b64encode(np.clip(np.round(np.sqrt(np.clip(a, 0, 1)) * 255), 0, 255)
+                                       .astype(np.uint8).tobytes()).decode("ascii")
+        return {"step": self.step, "peak": q(self.peak), "rms": q(self.rms)}
+
+    @classmethod
+    def unpack(cls, d: dict):
+        import base64
+        try:
+            w = cls(float(d["step"]))
+            dq = lambda s: (np.frombuffer(base64.b64decode(s), dtype=np.uint8).astype(np.float32) / 255) ** 2
+            w.peak, w.rms = dq(d["peak"]), dq(d["rms"])
+            w.complete = len(w.peak) > 1 and len(w.peak) == len(w.rms)
+            return w if w.complete else None
+        except Exception:
+            return None
+
+
+def audio_wave(src: str, duration: float, wave: Wave, on_progress: ProgressFn | None = None,
+               cancel: Callable[[], bool] | None = None) -> Wave:
+    """Read every sample of the file's sound (at a low rate - fast even for hours) into `wave`."""
+    hop = int(WAVE_SR * wave.step)
+    proc = ffmpeg_tools.popen(
+        [ffmpeg_tools.ffmpeg(), "-hide_banner", "-loglevel", "error", "-i", src, "-vn",
+         "-ac", "1", "-ar", str(WAVE_SR), "-f", "s16le", "pipe:1"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+    )
+    assert proc.stdout
+    chunk = hop * 2 * 1200                         # a minute of sound per read
+    leftover, done = b"", 0
+    total = max(1, int(duration / wave.step))
+    while True:
+        if cancel and cancel():
+            proc.kill()
+            raise Cancelled()
+        buf = proc.stdout.read(chunk)
+        if not buf:
+            break
+        buf = leftover + buf
+        usable = len(buf) - (len(buf) % (hop * 2))
+        leftover = buf[usable:]
+        a = np.frombuffer(buf[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+        fr = a.reshape(-1, hop)
+        wave.add(np.abs(fr).max(axis=1), np.sqrt(np.mean(fr * fr, axis=1)))
+        done += len(fr)
+        if on_progress:
+            on_progress(min(1.0, done / total), "Reading the sound levels…")
+    proc.wait()
+    wave.complete = True
+    return wave
+
+
 def audio_loudness(src: str, duration: float, on_progress: ProgressFn | None = None,
                    cancel: Callable[[], bool] | None = None) -> np.ndarray:
     """RMS loudness in dBFS per HOP, streamed so multi-hour files use little memory."""

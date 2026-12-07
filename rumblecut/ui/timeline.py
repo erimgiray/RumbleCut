@@ -33,34 +33,50 @@ def _hatch(p, rect, colour, step=7):
         k += step
     p.restore()
 
-def volume_levels(db) -> np.ndarray | None:
-    """Loudness in dB per half second -> 0..1 for drawing: the loudest bits reach the top, and anything
-    45 dB below them (near silence) sits on the floor. Shows the sound at every point of the stream."""
-    if db is None or len(db) < 2:
-        return None
-    db = np.asarray(db, dtype=float)
-    top = float(np.percentile(db, 99.5))
-    floor = top - 45.0
-    return np.clip((db - floor) / max(1.0, top - floor), 0.0, 1.0)
+WAVE_PEAK = QColor(96, 165, 220, 120)      # the sound: soft blue, so the green moments still stand out
+WAVE_RMS = QColor(140, 200, 245, 210)
 
 
-VOL_TOP = QColor(110, 190, 230, 200)        # volume: soft blue, so the green moments still stand out
-VOL_BOTTOM = QColor(60, 110, 160, 90)
-
-
-def _draw_volume(p, vals, xa, xb, bottom, h):
-    """Volume as a filled envelope (one value per pixel column)."""
-    if vals is None or len(vals) < 2:
+def _draw_wave(p, wave, va, vb, xa, xb, mid, half):
+    """Every bit of the sound between times va and vb, as a waveform centred on `mid`: the light outer
+    shape is the peaks, the brighter inner one the average level - like an audio editor. One column per
+    pixel; nothing is skipped (each column takes the loudest peak in its stretch)."""
+    if wave is None:
         return
-    path = QPainterPath(QPointF(xa, bottom))
-    n = len(vals) - 1
-    for j, v in enumerate(vals):
-        path.lineTo(QPointF(xa + j * (xb - xa) / n, bottom - float(v) * h))
-    path.lineTo(QPointF(xb, bottom))
-    grad = QLinearGradient(0, bottom - h, 0, bottom)
-    grad.setColorAt(0, VOL_TOP)
-    grad.setColorAt(1, VOL_BOTTOM)
-    p.fillPath(path, grad)
+    wave.gather()
+    n = len(wave.peak)
+    if n < 2 or vb <= va or xb - xa < 2:
+        return
+    if getattr(wave, "_scale_n", -1) != n:          # loudest bits fill the height
+        wave._scale = 1.0 / max(1e-3, float(np.percentile(wave.peak, 99.9)))
+        wave._scale_n = n
+    sc = wave._scale
+    cols = int(xb - xa)
+    edges = np.linspace(va, vb, cols + 1) / wave.step
+    idx = np.clip(edges.astype(np.int64), 0, n)
+    have = idx[:-1] < n                              # columns the sound has been read for so far
+    if not have.any():
+        return
+    last = int(np.nonzero(have)[0][-1]) + 1
+    ii = idx[:last]
+    jj = np.minimum(np.maximum(idx[1:last + 1], ii + 1), n)       # each column's stretch [ii, jj)
+    if jj[-1] < n:
+        pk = np.maximum.reduceat(wave.peak, np.append(ii, jj[-1]))[:-1]
+    else:
+        pk = np.maximum.reduceat(wave.peak, ii)
+    pk = np.where(jj - ii <= 1, wave.peak[ii], pk)                  # zoomed right in: one sample each
+    cs = np.concatenate(([0.0], np.cumsum(wave.rms, dtype=np.float64)))
+    rm = (cs[jj] - cs[ii]) / (jj - ii)
+    rm = np.minimum(rm, pk)
+    xs = xa + np.arange(last) * (xb - xa) / cols
+    for vals, col in ((np.clip(pk * sc, 0, 1), WAVE_PEAK), (np.clip(rm * sc * 1.4, 0, 1), WAVE_RMS)):
+        path = QPainterPath(QPointF(float(xs[0]), mid - float(vals[0]) * half))
+        for x, v in zip(xs[1:], vals[1:]):
+            path.lineTo(QPointF(float(x), mid - float(v) * half - 0.5))
+        for x, v in zip(xs[::-1], vals[::-1]):
+            path.lineTo(QPointF(float(x), mid + float(v) * half + 0.5))
+        path.closeSubpath()
+        p.fillPath(path, col)
 
 
 def _draw_score(p, vals, xa, xb, bottom, h, col, width):
@@ -115,7 +131,7 @@ class Timeline(QWidget):
         self.duration = 0.0
         self.times: np.ndarray | None = None
         self.score: np.ndarray | None = None
-        self.loud: np.ndarray | None = None  # 0..1 volume per time step (volume_levels)
+        self.wave = None                    # analysis.Wave: the sound level at every point
         self.clips: list[tuple[float, float]] = []
         self.selected = -1
         self.tips: list[str] = []
@@ -131,8 +147,8 @@ class Timeline(QWidget):
         self._dragging = False
         self.view = (0.0, 0.0)              # visible stretch (start, end); (0, duration) = zoomed out
 
-    def set_volume(self, levels):
-        self.loud = levels
+    def set_wave(self, wave):
+        self.wave = wave
         self.update()
 
     def set_data(self, duration, times=None, score=None):
@@ -315,14 +331,10 @@ class Timeline(QWidget):
                 p.setFont(f0)
             else:
                 p.drawText(QRectF(x0 - 10, 1, max(20, x1 - x0 + 20), 16), Qt.AlignCenter, f"{mark}{i + 1}")
-        # volume at every point (just the visible stretch), then the interest score as a thin line on top
+        # the sound at every point (just the visible stretch), then the interest score as a thin line on top
         tm = self.times
         w = max(2, int(self.width() - 16))
-        if self.loud is not None and len(self.loud) > 1:
-            lt = tm if tm is not None and len(tm) == len(self.loud) else np.arange(len(self.loud)) * 0.5
-            vals, ta, tb = _pool(self.loud, lt, va, vb, w)
-            if vals is not None:
-                _draw_volume(p, vals, self._x(ta), self._x(tb), bottom, h * 0.92)
+        _draw_wave(p, self.wave, va, vb, self._x(va), self._x(vb), (top + bottom) / 2, h / 2)
         sc = self.score
         if sc is not None and tm is not None and len(sc) > 1 and len(tm) == len(sc):
             vals, ta, tb = _pool(sc, tm, va, vb, w)
@@ -546,7 +558,7 @@ class ClipTimeline(QWidget):
         self.limits = (0.0, 1e9)
         self.playhead = 0.0
         self.times = self.score = None
-        self.loud = None               # 0..1 volume per time step, shared with the main timeline
+        self.wave = None               # analysis.Wave, shared with the main timeline
         self.time_fn = lambda t: t
         self.user = False
         self.end_fn = None         # stream time for an end point (defaults to time_fn)
@@ -622,14 +634,10 @@ class ClipTimeline(QWidget):
                 p.setPen(QColor("#6b7280"))
                 p.drawText(QRectF(x - 30, bottom + 1, 60, 14), Qt.AlignCenter, fmt_time(self.time_fn(t)))
             t += step
-        # volume at every point of this stretch, then the interest score as a thin line
+        # the sound at every point of this stretch, then the interest score as a thin line
         tm = self.times
         w = max(2, int(self.width()))
-        if self.loud is not None and len(self.loud) > 1:
-            lt = tm if tm is not None and len(tm) == len(self.loud) else np.arange(len(self.loud)) * 0.5
-            vals, ta, tb = _pool(self.loud, lt, a, b, w)
-            if vals is not None:
-                _draw_volume(p, vals, self._x(ta), self._x(tb), bottom, h * 0.92)
+        _draw_wave(p, self.wave, a, b, self._x(a), self._x(b), (top + bottom) / 2, h / 2)
         if self.score is not None and tm is not None and len(tm) > 1 and len(tm) == len(self.score):
             vals, ta, tb = _pool(self.score, tm, a, b, w)
             if vals is not None:

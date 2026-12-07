@@ -112,10 +112,11 @@ at the same loudness - the export levels each clip the same way - so quiet and l
 while you edit. Hover over it to see how loud the selected moment was and how much it was turned down.
 
 **The main timeline**
-- The blue shape is the **volume at every point** of the stream - tall where it's loud, flat where it's
-  quiet - so you can see talking, pauses and silent stretches at a glance. It appears as soon as the
-  stream is loaded, before any scan. The thin orange line on top is how interesting the scan found each
-  part. The zoomed bar underneath shows the same volume for the stretch around the selected moment.
+- The blue **waveform** is the sound at every point of the stream, like in an audio editor - every
+  sample is read, so talking, pauses and silent stretches all show. The light outer shape is the peaks,
+  the brighter inner one the average level. It fills in left to right as soon as the stream loads (a few
+  seconds even for hours), before any scan, and it's kept with the session. The thin orange line is how
+  interesting the scan found each part. The zoomed bar underneath shows the same waveform in detail.
 - The moment you're on is filled in; the others are dotted outlines. While one plays it glows white with ▶.
 - Click a moment to select it; drag it to move it, or drag its edges.
 - **Right-click empty space** to add your own moment there (5 seconds long - change it in
